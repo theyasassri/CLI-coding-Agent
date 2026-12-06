@@ -1,0 +1,85 @@
+# .auditor.yaml.example — Project-level CodeAuditor configuration.
+# Copy to .auditor.yaml at the root of your repository.
+# Project settings override ~/.auditor/config.yaml global defaults.
+
+version: "1"
+
+# ─── Scanner settings ────────────────────────────────────────────────────────
+scanner:
+  # Languages to scan. Currently supported: "python", "nodejs"
+  languages:
+    - python
+    - nodejs
+
+  # Directory globs to skip during scanning.
+  # Relative to the project root.
+  exclude:
+    - "tests/"
+    - "node_modules/"
+    - ".venv/"
+    - "env/"
+    - "dist/"
+    - "build/"
+
+  # Minimum severity level to report.
+  # Options: critical | high | medium | low
+  min_severity: medium
+
+# ─── Code quality thresholds ─────────────────────────────────────────────────
+quality:
+  # Minimum test coverage percentage (0–100).
+  # The agent will warn (not fail) when coverage drops below this.
+  min_coverage: 80
+
+  # Maximum cyclomatic complexity per function (Radon).
+  # Functions above this score are flagged for refactoring.
+  max_complexity: 10
+
+  # Maximum defect density: vulnerabilities per 100 lines of code.
+  max_defect_density: 0.1
+
+# ─── AI agent settings ───────────────────────────────────────────────────────
+agent:
+  # LLM provider to use: "gemini" | "claude"
+  provider: gemini
+
+  # Model name for the chosen provider.
+  # Gemini options:  "gemini-2.5-flash", "gemini-2.5-pro"
+  # Claude options:  "claude-sonnet-4-5", "claude-haiku-3-5"
+  model: gemini-2.5-flash
+
+  # Maximum self-healing retry cycles per finding before marking
+  # a vulnerability as NEEDS_HUMAN_REVIEW.
+  max_iterations: 3
+
+  # Token spending limit per full audit run.
+  # Prevents runaway costs on large repos.
+  max_tokens_budget: 200000
+
+  # Whether to automatically apply verified patches without prompting.
+  # Set to false to use --interactive confirmation mode instead.
+  auto_fix: false
+
+# ─── RAG / knowledge-base settings ──────────────────────────────────────────
+rag:
+  # Directories inside this repo whose source files should be indexed as
+  # "internal conventions" (security helpers, auth utilities, sanitizers, etc.)
+  # These are weighted higher than generic OWASP docs during retrieval.
+  convention_dirs:
+    - "security/"
+    - "auth/"
+    - "utils/"
+
+  # Number of nearest-neighbour candidates to fetch before MMR re-ranking.
+  top_k: 15
+
+  # Number of final passages passed to the agent after MMR de-duplication.
+  final_k: 4
+
+# ─── GitHub integration ──────────────────────────────────────────────────────
+github:
+  # Create a pull request automatically after verified patches are applied.
+  auto_pr: false
+
+  # The branch that pull requests will target.
+  base_branch: main
