@@ -1,0 +1,53 @@
+# ─── Python artefacts ────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# ─── Virtual environments ────────────────────────────────────────────────────
+.venv/
+venv/
+env/
+
+# ─── Testing & coverage ──────────────────────────────────────────────────────
+.pytest_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# ─── Type checking ───────────────────────────────────────────────────────────
+.mypy_cache/
+
+# ─── Ruff cache ──────────────────────────────────────────────────────────────
+.ruff_cache/
+
+# ─── IDE / editor ────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ─── OS artefacts ────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+
+# ─── CodeAuditor runtime state ───────────────────────────────────────────────
+# The vector store lives in ~/.auditor/ (outside the project) so it is not
+# accidentally committed. If a project-local override is used, ignore it too.
+.auditor_local/
+
+# ─── Sensitive config (never commit real API keys) ───────────────────────────
+.env
+.env.*
+!.env.example
+
+# ─── Generated reports ───────────────────────────────────────────────────────
+*.sarif
+audit-report*.json
+audit-report*.md

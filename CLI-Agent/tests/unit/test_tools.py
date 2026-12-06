@@ -1,0 +1,169 @@
+# tests/unit/test_tools.py
+#
+# WHY THESE TESTS MATTER
+# ──────────────────────
+# agent/tools.py is the only code that actually writes to disk on behalf of the
+# LLM.  Every path guard, every error message format, and every edge case in
+# replace_code_block must be pinned here.  If a path traversal guard breaks
+# or the ambiguity detection regresses, an adversarial prompt could escape the
+# project root or silently corrupt the wrong file.
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from agent.tools import (
+    _resolve_safe,
+    read_file_content,
+    replace_code_block,
+    validate_patch_integrity,
+)
+
+
+@pytest.fixture()
+def project(tmp_path: Path):
+    """
+    Create a minimal temporary project tree:
+        <tmp>/
+            myfile.py
+            subdir/
+                nested.py
+    """
+    (tmp_path / "myfile.py").write_text("x = eval(input())\n", encoding="utf-8")
+    sub = tmp_path / "subdir"
+    sub.mkdir()
+    (sub / "nested.py").write_text("print('hello')\n", encoding="utf-8")
+    return tmp_path
+
+
+# ─── _resolve_safe ────────────────────────────────────────────────────────────
+
+class TestResolveSafe:
+    def test_valid_path_resolves(self, project):
+        p = _resolve_safe("myfile.py", str(project))
+        assert p == project / "myfile.py"
+
+    def test_nested_path_resolves(self, project):
+        p = _resolve_safe("subdir/nested.py", str(project))
+        assert p == project / "subdir" / "nested.py"
+
+    def test_traversal_raises(self, project):
+        """../../etc/passwd must be blocked."""
+        with pytest.raises(ValueError, match="Path traversal blocked"):
+            _resolve_safe("../../etc/passwd", str(project))
+
+    def test_absolute_path_inside_root_blocked(self, project, tmp_path):
+        """Absolute paths outside root must be blocked (posix-style)."""
+        outside = Path(tempfile.mkdtemp())
+        with pytest.raises(ValueError):
+            _resolve_safe(str(outside / "evil.py"), str(project))
+
+
+# ─── read_file_content ────────────────────────────────────────────────────────
+
+class TestReadFileContent:
+    def test_reads_existing_file(self, project):
+        content = read_file_content("myfile.py", str(project))
+        assert "eval" in content
+
+    def test_missing_file_returns_error_string(self, project):
+        result = read_file_content("nonexistent.py", str(project))
+        assert result.startswith("ERROR")
+
+    def test_directory_returns_error_string(self, project):
+        result = read_file_content("subdir", str(project))
+        assert result.startswith("ERROR")
+
+    def test_traversal_returns_error_string(self, project):
+        result = read_file_content("../../etc/passwd", str(project))
+        assert result.startswith("ERROR")
+
+
+# ─── replace_code_block ──────────────────────────────────────────────────────
+
+class TestReplaceCodeBlock:
+    def test_successful_replacement(self, project):
+        result = replace_code_block(
+            "myfile.py",
+            str(project),
+            original_snippet="x = eval(input())\n",
+            replacement_snippet="import ast\nx = ast.literal_eval(input())\n",
+        )
+        assert result.startswith("SUCCESS")
+        content = (project / "myfile.py").read_text()
+        assert "ast.literal_eval" in content
+        # The bare dangerous pattern "= eval(" must be gone;
+        # "literal_eval(" is safe and expected to remain.
+        assert "= eval(" not in content
+
+    def test_snippet_not_found_returns_error(self, project):
+        result = replace_code_block(
+            "myfile.py",
+            str(project),
+            original_snippet="this_line_does_not_exist()\n",
+            replacement_snippet="pass\n",
+        )
+        assert result.startswith("ERROR")
+        assert "not found" in result.lower()
+
+    def test_ambiguous_snippet_returns_error(self, project):
+        """When original_snippet appears twice, the tool must refuse to patch."""
+        (project / "myfile.py").write_text(
+            "x = 1\nx = 1\n", encoding="utf-8"
+        )
+        result = replace_code_block(
+            "myfile.py",
+            str(project),
+            original_snippet="x = 1\n",
+            replacement_snippet="x = 2\n",
+        )
+        assert result.startswith("ERROR")
+        assert "2 times" in result or "appears" in result
+
+    def test_traversal_returns_error(self, project):
+        result = replace_code_block(
+            "../../evil.py",
+            str(project),
+            original_snippet="x",
+            replacement_snippet="y",
+        )
+        assert result.startswith("ERROR")
+
+    def test_missing_file_returns_error(self, project):
+        result = replace_code_block(
+            "ghost.py",
+            str(project),
+            original_snippet="x",
+            replacement_snippet="y",
+        )
+        assert result.startswith("ERROR")
+
+
+# ─── validate_patch_integrity ─────────────────────────────────────────────────
+
+class TestValidatePatchIntegrity:
+    def test_valid_syntax_passes_gate1(self, project):
+        # myfile.py starts with valid Python
+        result = validate_patch_integrity("myfile.py", str(project))
+        # May fail gate 2 or 3 but gate 1 must pass (no syntax error returned)
+        assert result["gate"] != "syntax" or result["success"]
+
+    def test_syntax_error_fails_gate1(self, project):
+        (project / "broken.py").write_text(
+            "def foo(\n    # intentional syntax error\n", encoding="utf-8"
+        )
+        result = validate_patch_integrity("broken.py", str(project))
+        assert result["success"] is False
+        assert result["gate"] == "syntax"
+        assert "SYNTAX" in result["feedback"].upper()
+
+    def test_missing_file_fails(self, project):
+        result = validate_patch_integrity("ghost.py", str(project))
+        assert result["success"] is False
+
+    def test_traversal_fails(self, project):
+        result = validate_patch_integrity("../../etc/passwd", str(project))
+        assert result["success"] is False

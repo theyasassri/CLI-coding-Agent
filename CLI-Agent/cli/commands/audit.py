@@ -1,85 +1,156 @@
-from pathlib import Path
+# cli/commands/audit.py
+#
+# WHY THIS FILE EXISTS
+# ────────────────────
+# This is the pipeline coordinator.  It sequences the five layers in order:
+#   1. Load & validate config
+#   2. Run the scanner
+#   3. Enrich findings with RAG context
+#   4. Display findings + optionally prompt for confirmation
+#   5. Run self-healing agent loop (unless --dry-run)
+#   6. Print healing summary
+#
+# WHY SEPARATE FROM cli/main.py:
+# main.py owns CLI argument parsing (click decorators).  audit.py owns the
+# business logic.  This split means we can call execute_audit_pipeline()
+# from tests or other callers without spinning up a click context.
+
+from __future__ import annotations
+
 import os
+import sys
+from pathlib import Path
+
 import click
 from rich.console import Console
-from rich.progress import Progress, SpinnerColumn, TextColumn
+from rich.prompt import Confirm
 
-# Import our cross-module layers
+from config.loader import load_settings
 from scanner import PythonScanner
-from rag import VectorStoreManager
-from agent import CodeRepairOrchestrator
+from rag.store import VectorStoreManager
+from rag.retriever import KnowledgeRetriever
+from agent.orchestrator import CodeRepairOrchestrator
+from cli.display import (
+    print_banner,
+    print_findings_table,
+    print_finding_detail,
+    print_healing_summary,
+    print_error,
+    print_warning,
+    print_success,
+)
 
 console = Console()
 
-def execute_audit_pipeline(target_path: str, dry_run: bool):
+
+def execute_audit_pipeline(
+    target_path: str,
+    dry_run: bool = False,
+    interactive: bool = False,
+) -> None:
     """
-    Main background operation that connects the AST scanner findings 
-    RAG database context matching, and the live AI healing engine loop.
+    Main audit pipeline.  Called by the `auditor scan` CLI command.
+
+    Args:
+        target_path:  Absolute or relative path to the directory to scan.
+        dry_run:      If True, show findings but do not apply any patches.
+        interactive:  If True, prompt the user to approve each diff before applying.
     """
+    print_banner()
+
     path_obj = Path(target_path).resolve()
-    
-    # 1. Initialize our visual progress bars using Rich
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        console=console
-    ) as progress:
-        
-        # Task Step A: Abstract Syntax Tree Extraction
-        scan_task = progress.add_task(description="[cyan]Parsing code into Abstract Syntax Trees...[/cyan]", total=None)
-        scanner = PythonScanner()
-        findings = scanner.scan(str(path_obj))
-        progress.update(scan_task, completed=True, description="[green]✓ AST Code Scanning Completed.[/green]")
-        
-        if not findings:
-            console.print("\n[bold green] Success! Your codebase matches all safety thresholds.[/bold green]")
-            return
+    if not path_obj.exists():
+        print_error(f"Target path does not exist: {target_path}")
+        sys.exit(1)
 
-        console.print(f"\n[bold yellow] Identified {len(findings)} security anti-patterns. Querying memory buffers...[/bold yellow]\n")
+    # ── 1. Load settings ─────────────────────────────────────────────────────
+    # Load from ~/.auditor/config.yaml and project .auditor.yaml.
+    # ValidationError surfaces here with a clear message if YAML is malformed.
+    try:
+        settings = load_settings(project_root=path_obj)
+    except Exception as exc:  # noqa: BLE001
+        print_error(f"Configuration error: {exc}")
+        sys.exit(1)
 
-        # Task Step B: Vector Store Querying (RAG Context Enrichment)
-        rag_task = progress.add_task(description="[magenta]Fetching matching structural guidelines from ChromaDB...[/magenta]", total=None)
-        
-        try:
-            store_manager = VectorStoreManager()
-            collection = store_manager.get_or_create_knowledge_collection()
-            
-            # Loop over findings to enrich them with background documentation context
-            for finding in findings:
-                # Query our vector store using the CWE description text as the query vector
-                results = collection.query(
-                    query_texts=[finding.description],
-                    n_results=1
-                )
-                
-                # If a contextual vector documentation block matches, attach it directly to the finding
-                if results and results['documents'] and results['documents'][0]:
-                    matched_doc = results['documents'][0][0]
-                    finding.fix_hint += f"\n\n[Reference Standard]:\n{matched_doc}"
-                    
-        except Exception as e:
-            # If the vector database isn't initialized yet, fail gracefully and fall back to native fixes
-            progress.update(rag_task, description="[yellow]! Vector store uninitialized. Skipping RAG integration.[/yellow]")
-            
-        progress.update(rag_task, completed=True, description="[green]✓ Retrieval-Augmented Context synthesis finished.[/green]")
+    # ── 2. Run scanner ───────────────────────────────────────────────────────
+    console.print("[bold cyan]⟳ Step 1 / 3 — Scanning codebase...[/bold cyan]")
+    scanner = PythonScanner()
+    findings = scanner.scan(str(path_obj))
 
-    # 2. Render final summary blocks or pass directly downstream to the LLM layer
-    for idx, f in enumerate(findings, 1):
-        console.print(f"\n[bold red]Vulnerability #{idx}: {f.cwe_id} ({f.severity})[/bold red]")
-        console.print(f"[bold white]Location:[/bold white] {f.file}:{f.line}")
-        console.print(f"[bold white]Issue:[/bold white] {f.description}")
-        console.print(f"[bold green]Suggested Patching Strategy:[/bold green]\n{f.fix_hint}")
-        console.print("-" * 60)
+    # Filter by min_severity from config
+    sev_order = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+    min_sev = sev_order.get(settings.scanner.min_severity.lower(), 1)
+    findings = [
+        f for f in findings
+        if sev_order.get(f.severity.lower(), 0) >= min_sev
+    ]
+
+    if not findings:
+        print_success("Scan complete — no findings at or above the configured severity threshold.")
+        return
+
+    console.print(
+        f"[bold yellow]⚠  {len(findings)} finding(s) detected.[/bold yellow]"
+    )
+
+    # ── 3. RAG context enrichment ─────────────────────────────────────────────
+    console.print("[bold cyan]⟳ Step 2 / 3 — Enriching findings with RAG context...[/bold cyan]")
+    try:
+        store = VectorStoreManager()
+        retriever = KnowledgeRetriever(store_manager=store)
+        retriever.enrich_findings(
+            findings,
+            top_k=settings.rag.top_k,
+            final_k=settings.rag.final_k,
+        )
+        print_success("RAG enrichment complete.")
+    except Exception as exc:  # noqa: BLE001
+        # RAG is optional — a missing or empty vector store must not stop the scan.
+        print_warning(
+            f"RAG enrichment skipped (store may not be initialised — run `auditor index`): {exc}"
+        )
+
+    # ── 4. Display findings ───────────────────────────────────────────────────
+    print_findings_table(findings)
 
     if dry_run:
-        console.print("\n[bold yellow] --dry-run active: AI agent structural autofix cycles skipped.[/bold yellow]")
-    else:
-        if not os.getenv("GEMINI_API_KEY"):
-            console.print("\n[bold red]Execution Halted: 'GEMINI_API_KEY' environment variable not found.[/bold red]")
-            console.print("[dim]Please set the key via: $env:GEMINI_API_KEY='your_key' (PowerShell) or use --dry-run[/dim]\n")
+        print_warning("--dry-run active: no patches will be applied.")
+        return
+
+    # ── 5. API key check before entering the agent loop ───────────────────────
+    provider = settings.agent.provider
+    key_map = {"gemini": "GEMINI_API_KEY", "claude": "ANTHROPIC_API_KEY"}
+    required_key = key_map.get(provider, "GEMINI_API_KEY")
+    if not os.getenv(required_key):
+        print_error(
+            f"'{required_key}' environment variable is not set.\n"
+            f"Set it via: $env:{required_key}='your_key'  (PowerShell)\n"
+            f"Or use --dry-run to preview findings without applying patches."
+        )
+        sys.exit(1)
+
+    # ── 6. Optional interactive approval ─────────────────────────────────────
+    if interactive:
+        confirmed = Confirm.ask(
+            f"\nReady to run the self-healing agent on {len(findings)} finding(s)?",
+            default=True,
+        )
+        if not confirmed:
+            print_warning("Agent loop cancelled by user.")
             return
-        console.print("\n[bold blue] Next Step: Passing payloads into the LLM Self-Healing Iteration Loop...[/bold blue]")
-        # This will trigger our agent/orchestrator.py code down the road!
-        orchestrator = CodeRepairOrchestrator(repo_path=str(path_obj))
-        orchestrator.execute_self_healing_loop(findings=findings)
- 
+
+    # ── 7. Self-healing agent loop ────────────────────────────────────────────
+    console.print("[bold cyan]⟳ Step 3 / 3 — Running self-healing agent loop...[/bold cyan]")
+    orchestrator = CodeRepairOrchestrator(
+        repo_path=str(path_obj),
+        provider=settings.agent.provider,
+        model=settings.agent.model,
+    )
+
+    results = orchestrator.execute_self_healing_loop(
+        findings=findings,
+        max_iterations=settings.agent.max_iterations,
+    )
+
+    # ── 8. Final summary ──────────────────────────────────────────────────────
+    print_healing_summary(results)
