@@ -194,23 +194,33 @@ def validate_patch_integrity(
         {
             "success": bool,
             "gate": "syntax" | "rescan" | "tests" | "all",
+            "gates": {"syntax": status, "rescan": status, "tests": status},
             "feedback": str   # human + LLM readable explanation
         }
     """
     base = Path(root_repo_path).resolve()
+    gates = {"syntax": "not_run", "rescan": "not_run", "tests": "not_run"}
+
+    def gate_failure(gate: str, feedback: str) -> dict:
+        gates[gate] = "failed"
+        return {
+            "success": False,
+            "gate": gate,
+            "feedback": feedback,
+            "gates": gates.copy(),
+        }
 
     # ── Path safety ──────────────────────────────────────────────────────────
     try:
         target = _resolve_safe(relative_path, root_repo_path)
     except ValueError as exc:
-        return {"success": False, "gate": "syntax", "feedback": str(exc)}
+        return gate_failure("syntax", str(exc))
 
     if not target.exists():
-        return {
-            "success": False,
-            "gate": "syntax",
-            "feedback": f"File '{relative_path}' not found — cannot validate.",
-        }
+        return gate_failure(
+            "syntax",
+            f"File '{relative_path}' not found — cannot validate.",
+        )
 
     # ── Gate 1: Syntax ───────────────────────────────────────────────────────
     # py_compile parses the file through CPython's compiler; any SyntaxError
@@ -222,16 +232,14 @@ def validate_patch_integrity(
             text=True,
         )
         if result.returncode != 0:
-            return {
-                "success": False,
-                "gate": "syntax",
-                "feedback": (
-                    f"SYNTAX ERROR in '{relative_path}':\n{result.stderr.strip()}\n"
-                    "Fix the syntax error and resubmit the patch."
-                ),
-            }
+            return gate_failure(
+                "syntax",
+                f"SYNTAX ERROR in '{relative_path}':\n{result.stderr.strip()}\n"
+                "Fix the syntax error and resubmit the patch.",
+            )
     except Exception as exc:  # noqa: BLE001
-        return {"success": False, "gate": "syntax", "feedback": f"Syntax check failed: {exc}"}
+        return gate_failure("syntax", f"Syntax check failed: {exc}")
+    gates["syntax"] = "passed"
 
     # ── Gate 2: Security re-scan ─────────────────────────────────────────────
     # Import here to avoid circular imports at module load time.
@@ -243,11 +251,14 @@ def validate_patch_integrity(
         scanner = PythonScanner()
         new_findings = scanner.scan(str(target.parent))
 
-        # Normalise the path for comparison — scanner returns relative paths
-        # from cwd so we compare on the stem/name level.
+        try:
+            expected_file = target.relative_to(Path.cwd()).as_posix()
+        except ValueError:
+            expected_file = f"{target.parent.name}/{target.name}"
+
         new_findings_in_file = [
             f for f in new_findings
-            if Path(f.file).name == target.name
+            if f.file.replace("\\", "/") == expected_file
         ]
 
         # Check the original CWE is gone
@@ -257,15 +268,12 @@ def validate_patch_integrity(
                 if f.cwe_id == original_cwe_id
             ]
             if still_present:
-                return {
-                    "success": False,
-                    "gate": "rescan",
-                    "feedback": (
-                        f"SECURITY RE-SCAN FAILED: {original_cwe_id} is still "
-                        f"present at line(s) {[f.line for f in still_present]}. "
-                        "The patch did not eliminate the vulnerability."
-                    ),
-                }
+                return gate_failure(
+                    "rescan",
+                    f"SECURITY RE-SCAN FAILED: {original_cwe_id} is still "
+                    f"present at line(s) {[f.line for f in still_present]}. "
+                    "The patch did not eliminate the vulnerability.",
+                )
 
         # Check no new CRITICAL/HIGH findings were introduced
         new_high = [
@@ -276,58 +284,62 @@ def validate_patch_integrity(
             descriptions = "; ".join(
                 f"[{f.cwe_id} L{f.line}] {f.description}" for f in new_high
             )
-            return {
-                "success": False,
-                "gate": "rescan",
-                "feedback": (
-                    f"SECURITY RE-SCAN FAILED: Patch introduced new high-severity "
-                    f"issues: {descriptions}. Revise the fix."
-                ),
-            }
+            return gate_failure(
+                "rescan",
+                f"SECURITY RE-SCAN FAILED: Patch introduced new high-severity "
+                f"issues: {descriptions}. Revise the fix.",
+            )
 
     except Exception as exc:  # noqa: BLE001
-        # Scanner import or execution failed — treat as a warning, not a blocker.
-        # We log but do not fail the gate so the agent can still proceed.
-        pass  # Security re-scan unavailable; continuing to Gate 3.
+        return gate_failure(
+            "rescan",
+            f"Security re-scan could not complete: {exc}",
+        )
+    gates["rescan"] = "passed"
 
     # ── Gate 3: Existing test suite ──────────────────────────────────────────
     tests_dir = base / "tests"
-    if tests_dir.exists():
-        try:
-            # Use pytest if available (installed in the venv) for richer output;
-            # fall back to unittest discover which ships with CPython.
-            test_result = subprocess.run(
-                [sys.executable, "-m", "pytest", str(tests_dir), "-q", "--tb=short"],
-                capture_output=True,
-                text=True,
-                timeout=60,  # 60 s hard cap — prevents the loop hanging forever
-                cwd=str(base),
+    if not tests_dir.is_dir():
+        return {
+            "success": False,
+            "gate": "tests",
+            "feedback": (
+                f"Tests could not run: '{tests_dir}' does not exist. "
+                "A patch cannot be verified without a test suite."
+            ),
+            "gates": gates.copy(),
+        }
+
+    try:
+        test_result = subprocess.run(
+            [sys.executable, "-m", "pytest", str(tests_dir), "-q", "--tb=short"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=str(base),
+        )
+        if test_result.returncode != 0:
+            return gate_failure(
+                "tests",
+                f"TEST SUITE FAILED after patch:\n"
+                f"{test_result.stdout[-2000:]}\n"
+                f"{test_result.stderr[-500:]}\n"
+                "Fix the regression and resubmit.",
             )
-            if test_result.returncode != 0:
-                return {
-                    "success": False,
-                    "gate": "tests",
-                    "feedback": (
-                        f"TEST SUITE FAILED after patch:\n"
-                        f"{test_result.stdout[-2000:]}\n"
-                        f"{test_result.stderr[-500:]}\n"
-                        "Fix the regression and resubmit."
-                    ),
-                }
-        except subprocess.TimeoutExpired:
-            return {
-                "success": False,
-                "gate": "tests",
-                "feedback": "TEST SUITE TIMED OUT (> 60 s). Investigate test performance.",
-            }
-        except Exception as exc:  # noqa: BLE001
-            # Could not run tests (pytest not installed, etc.) — skip gracefully.
-            pass
+    except subprocess.TimeoutExpired:
+        return gate_failure(
+            "tests",
+            "TEST SUITE TIMED OUT (> 60 s). Investigate test performance.",
+        )
+    except Exception as exc:  # noqa: BLE001
+        return gate_failure("tests", f"Test suite could not run: {exc}")
+    gates["tests"] = "passed"
 
     # ── All gates passed ─────────────────────────────────────────────────────
     return {
         "success": True,
         "gate": "all",
+        "gates": gates,
         "feedback": (
             f"All verification gates passed for '{relative_path}': "
             "syntax OK, security re-scan clean, tests green."
