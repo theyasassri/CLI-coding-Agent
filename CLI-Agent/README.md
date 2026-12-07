@@ -1,6 +1,6 @@
 # CodeAuditor — Verified, Architecture-Aware Security & Quality CLI Agent
 
-> **Stop merging unverified AI patches. Stop triaging noisy linter alerts.**  
+> **Stop merging unverified AI patches. Stop triaging noisy linter alerts.**
 > CodeAuditor is a terminal-first, autonomous security & code-quality remediation agent that **proves** a vulnerability is fixed without breaking your app—using your own codebase's conventions, not generic AI guesses.
 
 ---
