@@ -10,13 +10,12 @@
 from __future__ import annotations
 
 import textwrap
-import tempfile
 from pathlib import Path
 
 import pytest
 
-from scanner.python_scanner import PythonScanner
 from scanner.base import Finding
+from scanner.python_scanner import PythonScanner
 
 
 @pytest.fixture()
@@ -129,6 +128,20 @@ class TestCleanFile:
         """)
         findings = scanner.scan(str(f.parent))
         assert findings == [], f"Expected no findings, got: {findings}"
+
+
+def test_scan_file_propagates_parse_errors(scanner, temp_py_file):
+    source = temp_py_file("def broken(:\n    pass\n")
+
+    with pytest.raises(SyntaxError):
+        scanner.scan_file(source, root_path=source.parent)
+
+
+def test_strict_scan_does_not_skip_parse_errors(scanner, temp_py_file):
+    source = temp_py_file("def broken(:\n    pass\n")
+
+    with pytest.raises(RuntimeError, match="Could not scan"):
+        scanner.scan_strict(str(source.parent))
 
 
 # ─── Finding dataclass ────────────────────────────────────────────────────────

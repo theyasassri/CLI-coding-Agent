@@ -172,10 +172,10 @@ class TestValidatePatchIntegrity:
         assert result["success"] is False
 
     def test_rescan_error_fails_closed(self, project, monkeypatch):
-        def fail_scan(self, repo_path):
+        def fail_scan(self, file_path, root_path=None):
             raise RuntimeError("scanner unavailable")
 
-        monkeypatch.setattr(PythonScanner, "scan", fail_scan)
+        monkeypatch.setattr(PythonScanner, "scan_file", fail_scan)
         result = validate_patch_integrity("myfile.py", str(project))
 
         assert result["success"] is False
@@ -200,8 +200,8 @@ class TestValidatePatchIntegrity:
         )
         monkeypatch.setattr(
             PythonScanner,
-            "scan",
-            lambda self, repo_path: [other_file_finding],
+            "scan_file",
+            lambda self, file_path, root_path=None: [other_file_finding],
         )
         result = validate_patch_integrity("myfile.py", str(project))
 
@@ -222,8 +222,8 @@ class TestValidatePatchIntegrity:
         )
         monkeypatch.setattr(
             PythonScanner,
-            "scan",
-            lambda self, repo_path: [existing_finding],
+            "scan_file",
+            lambda self, file_path, root_path=None: [existing_finding],
         )
 
         result = validate_patch_integrity(
@@ -249,8 +249,8 @@ class TestValidatePatchIntegrity:
         )
         monkeypatch.setattr(
             PythonScanner,
-            "scan",
-            lambda self, repo_path: [introduced_finding],
+            "scan_file",
+            lambda self, file_path, root_path=None: [introduced_finding],
         )
 
         result = validate_patch_integrity(
@@ -279,8 +279,8 @@ class TestValidatePatchIntegrity:
         ]
         monkeypatch.setattr(
             PythonScanner,
-            "scan",
-            lambda self, repo_path: baseline[:1],
+            "scan_file",
+            lambda self, file_path, root_path=None: baseline[:1],
         )
 
         result = validate_patch_integrity(
@@ -295,7 +295,11 @@ class TestValidatePatchIntegrity:
 
     def test_missing_test_suite_does_not_count_as_verified(self, project, monkeypatch):
         (project / "myfile.py").write_text("value = 1\n", encoding="utf-8")
-        monkeypatch.setattr(PythonScanner, "scan", lambda self, repo_path: [])
+        monkeypatch.setattr(
+            PythonScanner,
+            "scan_file",
+            lambda self, file_path, root_path=None: [],
+        )
 
         result = validate_patch_integrity("myfile.py", str(project))
 
@@ -307,7 +311,11 @@ class TestValidatePatchIntegrity:
     def test_test_runner_error_fails_closed(self, project, monkeypatch):
         (project / "myfile.py").write_text("value = 1\n", encoding="utf-8")
         (project / "tests").mkdir()
-        monkeypatch.setattr(PythonScanner, "scan", lambda self, repo_path: [])
+        monkeypatch.setattr(
+            PythonScanner,
+            "scan_file",
+            lambda self, file_path, root_path=None: [],
+        )
 
         def fail_pytest(command, **kwargs):
             if "py_compile" in command:
@@ -327,7 +335,11 @@ class TestValidatePatchIntegrity:
         tests_dir = project / "tests"
         tests_dir.mkdir()
         (tests_dir / "test_ok.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
-        monkeypatch.setattr(PythonScanner, "scan", lambda self, repo_path: [])
+        monkeypatch.setattr(
+            PythonScanner,
+            "scan_file",
+            lambda self, file_path, root_path=None: [],
+        )
 
         result = validate_patch_integrity("myfile.py", str(project))
 

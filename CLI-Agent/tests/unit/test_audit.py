@@ -45,6 +45,9 @@ def test_ci_dry_run_exits_when_finding_meets_threshold(tmp_path, monkeypatch) ->
         def scan(self, path):
             return [finding]
 
+        def scan_strict(self, path):
+            return self.scan(path)
+
     class Retriever:
         def __init__(self, store_manager):
             pass
@@ -63,6 +66,27 @@ def test_ci_dry_run_exits_when_finding_meets_threshold(tmp_path, monkeypatch) ->
             dry_run=True,
             ci=True,
             fail_on="high",
+        )
+
+    assert exc_info.value.code == 1
+
+
+def test_ci_exits_when_initial_scan_is_incomplete(tmp_path, monkeypatch) -> None:
+    settings = SimpleNamespace(
+        scanner=SimpleNamespace(min_severity="low"),
+    )
+
+    class Scanner:
+        def scan_strict(self, path):
+            raise RuntimeError("could not parse source")
+
+    monkeypatch.setattr(audit, "load_settings", lambda **kwargs: settings)
+    monkeypatch.setattr(audit, "PythonScanner", Scanner)
+
+    with pytest.raises(SystemExit) as exc_info:
+        audit.execute_audit_pipeline(
+            target_path=str(tmp_path),
+            ci=True,
         )
 
     assert exc_info.value.code == 1
