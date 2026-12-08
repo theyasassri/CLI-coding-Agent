@@ -30,12 +30,12 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    # Imported only for type hints so we don't create a circular import at runtime.
-    pass
+    from scanner.base import Finding
 
 
 # ─── Shared helper ───────────────────────────────────────────────────────────
@@ -169,6 +169,7 @@ def validate_patch_integrity(
     relative_path: str,
     root_repo_path: str,
     original_cwe_id: str | None = None,
+    baseline_findings: list[Finding] | None = None,
 ) -> dict:
     """
     Run the three verification gates on a patched file and return a
@@ -179,8 +180,9 @@ def validate_patch_integrity(
 
     Gate 2 — Security re-scan:
         Re-runs PythonScanner on the modified file and asserts the original
-        CWE finding is no longer present AND no new CRITICAL/HIGH issues
-        were introduced.  This is the core "proof-of-fix" gate.
+        original CWE finding is reduced compared with the pre-patch baseline
+        AND no new CRITICAL/HIGH issues were introduced. This is the core
+        "proof-of-fix" gate.
         WHY: Most AI fixers only check syntax.  Proving the scanner no longer
         fires on the target line is the only objective evidence the
         vulnerability was eliminated.
@@ -260,26 +262,60 @@ def validate_patch_integrity(
             f for f in new_findings
             if f.file.replace("\\", "/") == expected_file
         ]
+        baseline_in_file = [
+            f for f in baseline_findings or []
+            if f.file.replace("\\", "/") == expected_file
+        ]
 
-        # Check the original CWE is gone
+        baseline_cwe_counts = Counter(f.cwe_id for f in baseline_in_file)
+        current_cwe_counts = Counter(f.cwe_id for f in new_findings_in_file)
+
         if original_cwe_id:
-            still_present = [
-                f for f in new_findings_in_file
-                if f.cwe_id == original_cwe_id
-            ]
-            if still_present:
+            baseline_count = baseline_cwe_counts[original_cwe_id]
+            current_count = current_cwe_counts[original_cwe_id]
+            target_still_present = (
+                current_count > 0
+                if baseline_findings is None or baseline_count == 0
+                else current_count >= baseline_count
+            )
+            if target_still_present:
+                remaining = [
+                    f for f in new_findings_in_file
+                    if f.cwe_id == original_cwe_id
+                ]
                 return gate_failure(
                     "rescan",
                     f"SECURITY RE-SCAN FAILED: {original_cwe_id} is still "
-                    f"present at line(s) {[f.line for f in still_present]}. "
-                    "The patch did not eliminate the vulnerability.",
+                    f"present at line(s) {[f.line for f in remaining]}. "
+                    "The patch did not reduce this finding compared with the baseline.",
                 )
 
-        # Check no new CRITICAL/HIGH findings were introduced
-        new_high = [
-            f for f in new_findings_in_file
-            if f.severity in ("CRITICAL", "HIGH")
-        ]
+        def high_finding_key(finding: Finding) -> tuple[str, str, str]:
+            return (
+                finding.cwe_id,
+                finding.severity.upper(),
+                finding.description,
+            )
+
+        baseline_high_counts = Counter(
+            high_finding_key(f)
+            for f in baseline_in_file
+            if f.severity.upper() in ("CRITICAL", "HIGH")
+        )
+        current_high_counts = Counter(
+            high_finding_key(f)
+            for f in new_findings_in_file
+            if f.severity.upper() in ("CRITICAL", "HIGH")
+        )
+        introduced_high_counts = current_high_counts - baseline_high_counts
+        new_high = []
+        for finding in new_findings_in_file:
+            if finding.severity.upper() not in ("CRITICAL", "HIGH"):
+                continue
+            key = high_finding_key(finding)
+            if introduced_high_counts[key] > 0:
+                new_high.append(finding)
+                introduced_high_counts[key] -= 1
         if new_high:
             descriptions = "; ".join(
                 f"[{f.cwe_id} L{f.line}] {f.description}" for f in new_high

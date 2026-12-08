@@ -209,6 +209,90 @@ class TestValidatePatchIntegrity:
         assert result["gates"]["rescan"] == "passed"
         assert result["gates"]["tests"] == "not_run"
 
+    def test_preexisting_high_finding_is_not_reported_as_new(self, project, monkeypatch):
+        (project / "myfile.py").write_text("value = 1\n", encoding="utf-8")
+        existing_finding = Finding(
+            file=f"{project.name}/myfile.py",
+            line=1,
+            col=0,
+            severity="HIGH",
+            cwe_id="CWE-78",
+            description="Pre-existing high severity finding.",
+            fix_hint="",
+        )
+        monkeypatch.setattr(
+            PythonScanner,
+            "scan",
+            lambda self, repo_path: [existing_finding],
+        )
+
+        result = validate_patch_integrity(
+            "myfile.py",
+            str(project),
+            original_cwe_id="CWE-95",
+            baseline_findings=[existing_finding],
+        )
+
+        assert result["gate"] == "tests"
+        assert result["gates"]["rescan"] == "passed"
+
+    def test_new_high_finding_fails_against_baseline(self, project, monkeypatch):
+        (project / "myfile.py").write_text("value = 1\n", encoding="utf-8")
+        introduced_finding = Finding(
+            file=f"{project.name}/myfile.py",
+            line=1,
+            col=0,
+            severity="HIGH",
+            cwe_id="CWE-78",
+            description="New high severity finding.",
+            fix_hint="",
+        )
+        monkeypatch.setattr(
+            PythonScanner,
+            "scan",
+            lambda self, repo_path: [introduced_finding],
+        )
+
+        result = validate_patch_integrity(
+            "myfile.py",
+            str(project),
+            baseline_findings=[],
+        )
+
+        assert result["success"] is False
+        assert result["gate"] == "rescan"
+        assert "introduced new high-severity" in result["feedback"]
+
+    def test_baseline_cwe_count_must_decrease(self, project, monkeypatch):
+        (project / "myfile.py").write_text("value = 1\n", encoding="utf-8")
+        baseline = [
+            Finding(
+                file=f"{project.name}/myfile.py",
+                line=line,
+                col=0,
+                severity="CRITICAL",
+                cwe_id="CWE-95",
+                description="Direct eval finding.",
+                fix_hint="",
+            )
+            for line in (1, 2)
+        ]
+        monkeypatch.setattr(
+            PythonScanner,
+            "scan",
+            lambda self, repo_path: baseline[:1],
+        )
+
+        result = validate_patch_integrity(
+            "myfile.py",
+            str(project),
+            original_cwe_id="CWE-95",
+            baseline_findings=baseline,
+        )
+
+        assert result["gate"] == "tests"
+        assert result["gates"]["rescan"] == "passed"
+
     def test_missing_test_suite_does_not_count_as_verified(self, project, monkeypatch):
         (project / "myfile.py").write_text("value = 1\n", encoding="utf-8")
         monkeypatch.setattr(PythonScanner, "scan", lambda self, repo_path: [])

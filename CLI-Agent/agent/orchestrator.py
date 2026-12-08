@@ -32,24 +32,29 @@
 
 from __future__ import annotations
 
-import os
 import difflib
-from dataclasses import dataclass, field
+import os
+from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Dict, Any
-
-from rich.console import Console
-from rich.syntax import Syntax
-from rich.panel import Panel
+from typing import Any, Dict, List
 
 # Google GenAI SDK — official client for Gemini's native function-calling API.
 from google import genai
 from google.genai import types as genai_types
+from rich.console import Console
+from rich.panel import Panel
 
 from agent.tools import read_file_content, replace_code_block, validate_patch_integrity
 from scanner.base import Finding
 
 console = Console()
+
+
+def _restore_snapshot(relative_path: str, repo_path: str, snapshot: str) -> None:
+    from agent.tools import _resolve_safe  # noqa: PLC0415
+
+    target = _resolve_safe(relative_path, repo_path)
+    target.write_text(snapshot, encoding="utf-8")
 
 
 # ─── Healing result ──────────────────────────────────────────────────────────
@@ -61,8 +66,8 @@ class HealingResult:
     Consumed by the display layer, report exporter, and PR builder.
     """
     finding: Finding
-    status: str          # "fixed" | "needs_review" | "skipped"
-    gate_failed: str     # "none" | "syntax" | "rescan" | "tests"
+    status: str          # "fixed" | "needs_review" | "skipped" | "rollback_failed"
+    gate_failed: str     # "none" | "syntax" | "rescan" | "tests" | "rollback"
     diff: str            # unified diff string (empty if no patch was applied)
     message: str         # human-readable explanation
 
@@ -344,6 +349,7 @@ class CodeRepairOrchestrator:
                                 str((call.args or {}).get("relative_path", "")),
                                 self.repo_path,
                                 original_cwe_id=finding.cwe_id,
+                                baseline_findings=findings,
                             )
 
                             if val["success"]:
@@ -357,7 +363,10 @@ class CodeRepairOrchestrator:
                                     f"  [bold red]✗ Gate '{val['gate']}' failed:[/bold red] "
                                     f"{val['feedback']}"
                                 )
-                                result_str += f"\n\nVERIFICATION FAILED (gate={val['gate']}):\n{val['feedback']}"
+                                result_str += (
+                                    f"\n\nVERIFICATION FAILED (gate={val['gate']}):\n"
+                                    f"{val['feedback']}"
+                                )
                                 final_gate = val["gate"]
                                 final_message = val["feedback"]
 
@@ -391,13 +400,17 @@ class CodeRepairOrchestrator:
                 console.print(
                     f"  [bold red]⟲ Rolling back changes to '{finding.file}'...[/bold red]"
                 )
-                from agent.tools import _resolve_safe  # noqa: PLC0415
                 try:
-                    target = _resolve_safe(finding.file, self.repo_path)
-                    target.write_text(snapshot, encoding="utf-8")
+                    _restore_snapshot(finding.file, self.repo_path, snapshot)
                     console.print("  [yellow]↩ File restored to original state.[/yellow]")
                 except Exception as exc:  # noqa: BLE001
-                    console.print(f"  [red]Rollback failed: {exc}[/red]")
+                    final_status = "rollback_failed"
+                    final_gate = "rollback"
+                    final_message = (
+                        f"{final_message} Rollback failed; manually restore "
+                        f"'{finding.file}': {exc}"
+                    )
+                    console.print(f"  [bold red]{final_message}[/bold red]")
 
             results.append(HealingResult(
                 finding=finding,
@@ -407,7 +420,10 @@ class CodeRepairOrchestrator:
                 message=final_message,
             ))
 
-            status_colour = "green" if final_status == "fixed" else "yellow"
+            status_colour = {
+                "fixed": "green",
+                "rollback_failed": "red",
+            }.get(final_status, "yellow")
             console.print(
                 f"  [bold {status_colour}]Status: {final_status.upper()}[/bold {status_colour}]\n"
             )
