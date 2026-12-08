@@ -44,15 +44,19 @@ from google.genai import types as genai_types
 from rich.console import Console
 from rich.panel import Panel
 
-from agent.tools import read_file_content, replace_code_block, validate_patch_integrity
+from agent.tools import (
+    _resolve_safe,
+    read_file_content,
+    replace_code_block,
+    validate_patch_integrity,
+)
 from scanner.base import Finding
+from scanner.python_scanner import PythonScanner
 
 console = Console()
 
 
 def _restore_snapshot(relative_path: str, repo_path: str, snapshot: str) -> None:
-    from agent.tools import _resolve_safe  # noqa: PLC0415
-
     target = _resolve_safe(relative_path, repo_path)
     target.write_text(snapshot, encoding="utf-8")
 
@@ -291,6 +295,22 @@ class CodeRepairOrchestrator:
                 ))
                 continue
 
+            try:
+                target = _resolve_safe(finding.file, self.repo_path)
+                baseline_findings = PythonScanner().scan_file(
+                    target,
+                    root_path=self.repo_path,
+                )
+            except (OSError, UnicodeError, SyntaxError, ValueError, RuntimeError) as exc:
+                results.append(HealingResult(
+                    finding=finding,
+                    status="skipped",
+                    gate_failed="rescan",
+                    diff="",
+                    message=f"Could not establish a security baseline: {exc}",
+                ))
+                continue
+
             # ── 2. Create a fresh LLM chat session for this finding ───────────
             # A new session per finding means conversation history from one
             # finding never bleeds into another's reasoning.
@@ -349,7 +369,7 @@ class CodeRepairOrchestrator:
                                 str((call.args or {}).get("relative_path", "")),
                                 self.repo_path,
                                 original_cwe_id=finding.cwe_id,
-                                baseline_findings=findings,
+                                baseline_findings=baseline_findings,
                             )
 
                             if val["success"]:

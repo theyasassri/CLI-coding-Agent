@@ -96,7 +96,15 @@ def execute_audit_pipeline(
     # ── 2. Run scanner ───────────────────────────────────────────────────────
     console.print("[bold cyan]⟳ Step 1 / 3 — Scanning codebase...[/bold cyan]")
     scanner = PythonScanner()
-    findings = scanner.scan(str(path_obj))
+    try:
+        findings = (
+            scanner.scan_strict(str(path_obj))
+            if ci
+            else scanner.scan(str(path_obj))
+        )
+    except RuntimeError as exc:
+        print_error(f"Scan incomplete: {exc}")
+        sys.exit(1)
 
     # Filter by min_severity from config
     sev_order = {"low": 0, "medium": 1, "high": 2, "critical": 3}

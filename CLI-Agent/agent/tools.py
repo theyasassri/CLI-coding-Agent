@@ -180,7 +180,7 @@ def validate_patch_integrity(
 
     Gate 2 — Security re-scan:
         Re-runs PythonScanner on the modified file and asserts the original
-        original CWE finding is reduced compared with the pre-patch baseline
+        CWE finding is reduced compared with the pre-patch baseline
         AND no new CRITICAL/HIGH issues were introduced. This is the core
         "proof-of-fix" gate.
         WHY: Most AI fixers only check syntax.  Proving the scanner no longer
@@ -251,12 +251,12 @@ def validate_patch_integrity(
         from scanner.python_scanner import PythonScanner  # noqa: PLC0415
 
         scanner = PythonScanner()
-        new_findings = scanner.scan(str(target.parent))
+        new_findings = scanner.scan_file(target, root_path=base)
 
         try:
             expected_file = target.relative_to(Path.cwd()).as_posix()
         except ValueError:
-            expected_file = f"{target.parent.name}/{target.name}"
+            expected_file = f"{base.name}/{target.relative_to(base).as_posix()}"
 
         new_findings_in_file = [
             f for f in new_findings
