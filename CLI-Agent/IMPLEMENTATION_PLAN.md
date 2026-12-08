@@ -2,7 +2,7 @@
 
 This document defines the complete, step-by-step engineering plan to take **CodeAuditor** from its current early prototype to a production-grade, verified, architecture-aware CLI security & quality agent.
 
-## Current Baseline (Verified 2026-12-07)
+## Current Baseline (Verified 2026-12-08)
 
 This section records the state of the current workspace, not a released product. The README describes intended capabilities; treat a capability as complete only when its acceptance criteria below pass.
 
@@ -12,30 +12,47 @@ This section records the state of the current workspace, not a released product.
 - A Python AST scanner for direct `eval()` calls and `subprocess.run(..., shell=True)`.
 - Local ChromaDB indexing and retrieval, including an MMR selection implementation.
 - Path-contained file access, unique-snippet patching, and rollback-oriented remediation orchestration.
-- A test suite with 35 passing tests when run under the system Python interpreter.
+- A test suite with 48 passing tests under system Python 3.14.3 (`python -m pytest -q`).
 
 ### Partial, missing, or not yet demonstrated
 
 - The scanner currently runs Python rules only. `scanner/context.py`, `scanner/node_scanner.py`, and `cli/commands/report.py` are empty; context extraction, Node scanning, SARIF/JSON/Markdown export, and their tests are not implemented.
-- `--ci` and `--fail-on` are accepted by the CLI but do not currently determine the process exit code. The report command is not registered.
+- `--ci` and `--fail-on` now reach the audit pipeline and fail the process for unresolved findings at or above the threshold (`low` by default); dry-run findings are all unresolved. The report command is not registered.
 - The remediation path currently constructs the Gemini provider only. Selecting Claude in configuration does not provide a Claude implementation.
-- Verification is not yet a trustworthy three-gate guarantee: scanner errors are swallowed, and tests are skipped when no `tests/` directory exists. A skipped or unavailable gate must not be reported as a verified pass.
+- Verification now reports per-gate `passed`/`failed`/`not_run` outcomes, fails closed when required gates cannot run, matches the target by normalized path, and compares high-severity findings with a pre-patch baseline. Rollback failures are represented distinctly in the result and summary. Remaining scanner gap: individual unreadable or unparsable files are still logged and skipped during ordinary scans.
 - Interactive mode asks for approval before starting the healing run, not separately for each proposed diff.
 - The GitHub PR manager is not wired into the CLI; it stages all changes with `git add .` and does not yet enforce the planned clean-tree, explicit-file, or secret-scrubbing protections.
 - The indexer records file hashes but does not yet use them to skip unchanged files. Chunk IDs are based on file stems, so same-named files can collide.
 - No benchmark results, end-to-end remediation evidence, release package, or measured performance/cost results are present yet.
-- The current `.venv` lacks pytest. The observed 35-test pass used the system Python; standardize and document the supported test environment.
+- The current `.venv` lacks pytest. The observed 44-test pass used the system Python; standardize and document the supported test environment.
 
 ### Recommended execution order
 
 Keep the first deliverable deliberately narrow: a dependable Python-only workflow. Do not start automatic PRs, more languages, or additional LLM providers until the core workflow can prove its behavior.
 
-1. **P0 — Make the existing workflow honest and safe.** Wire CI exit behavior; make every required verification gate fail closed; clearly distinguish verified, unverified, and failed outcomes; fix the index identity/cache issues; and make the interactive approval correspond to the individual patch diff.
+1. **P0 — Finish making verification and CI outcomes truthful.** This branch implements explicit gate outcomes, fail-closed handling for unavailable verification, exact target-path matching, pre-patch comparison for high-severity findings, explicit rollback failure reporting, and CI threshold exits. Remaining: decide how verification should report scanner per-file skips, fix index identity/cache issues, and make interactive approval correspond to each diff. Treat P0 as complete only after those protections pass tests.
 2. **P1 — Establish a measurable Python baseline.** Add deterministic fixtures and tests for detection, false positives, path boundaries, patch rollback, and verification failures. Record scan duration and detector outcomes.
 3. **P2 — Complete a small end-to-end product slice.** Support Python scanning, a useful JSON report, human-reviewed remediation, and reproducible verification from a clean install. Document exactly which checks ran.
-4. **P3 — Add CI and interoperability.** Implement and register SARIF export, enforce severity thresholds and exit codes, and add an example CI workflow.
+4. **P3 — Add CI and interoperability.** Register SARIF export and add an example CI workflow. Severity thresholds and CI exit behavior are implemented in the current working tree but need broader end-to-end coverage before release.
 5. **P4 — Expand capability after the baseline is stable.** Add context extraction, Node scanning, repository-convention indexing improvements, and provider alternatives as separate measured increments.
 6. **P5 — Harden integrations and prepare a release.** Only then wire explicit-file GitHub PR creation, secret handling, benchmarks, packaging, and release documentation.
+
+### P0 progress and remaining implementation
+
+Implemented in this milestone:
+
+- Verification gate states and fail-closed behavior for re-scan exceptions, missing test suites, test-runner failures, and timeouts.
+- Exact file-path matching and pre-patch baseline comparison during re-scan; existing high-severity findings no longer automatically fail a patch, while new findings and unreduced target findings do.
+- Explicit `rollback_failed` result status, gate, message, and red summary count when restoring the original file fails.
+- `--ci`/`--fail-on` propagation and non-zero exits for unresolved findings at or above the requested severity; when `--fail-on` is omitted, the threshold is `low`.
+- Regression tests for those cases; all 48 project tests pass, and the changed Python files pass Ruff `E`, `F`, and `I` checks.
+
+Remaining before P0 is complete:
+
+1. Review whether Python scanner per-file read/parse skips need explicit failure reporting during verification, without making ordinary repository scans unnecessarily brittle.
+2. Finish the P0 index identity/cache and per-diff approval safeguards after the verification/CI behavior is stable.
+
+Acceptance for the implemented slice: all 48 tests pass; no missing or failed gate can yield a verified fix; same-basename findings are not misattributed; pre-existing high findings are distinguished from new ones; rollback failures are explicit; and CI exits non-zero exactly when unresolved findings meet the configured threshold. After remaining P0 safeguards pass, take up deterministic Python fixtures and baseline metrics. Do not start Node.js scanning or SARIF export yet.
 
 ### Completion and performance measures
 
@@ -176,8 +193,8 @@ For each milestone, record evidence in tests or benchmark output. At minimum tra
    - Add regex secret-scrubbing on PR titles/bodies before calling `gh pr create` or PyGitHub.
    - Wire `GitHubPRManager` into [cli/commands/audit.py](file:///c:/newproject/CLI-coding-Agent/CLI-Agent/cli/commands/audit.py) behind `--pr` / `--no-pr`.
 3. **CI Mode (`--ci --fail-on <severity>`)**
-   - Exit with non-zero code if unfixed findings >= threshold remain.
-   - Provide a ready-to-use `.github/workflows/auditor.yml` template.
+   - Implemented in the current working tree: exit non-zero if unresolved findings meet the configured threshold; `--fail-on` defaults to `low`.
+   - Still needed: provide a ready-to-use `.github/workflows/auditor.yml` template and add broader CI integration coverage.
 
 **Exit Criteria:** Running `auditor audit . --pr` on a test GitHub repo creates a clean branch, commits only fixed files, and opens a PR with verification gate results.
 

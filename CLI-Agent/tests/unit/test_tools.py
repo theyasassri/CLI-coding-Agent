@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -21,6 +22,8 @@ from agent.tools import (
     replace_code_block,
     validate_patch_integrity,
 )
+from scanner.base import Finding
+from scanner.python_scanner import PythonScanner
 
 
 @pytest.fixture()
@@ -167,3 +170,171 @@ class TestValidatePatchIntegrity:
     def test_traversal_fails(self, project):
         result = validate_patch_integrity("../../etc/passwd", str(project))
         assert result["success"] is False
+
+    def test_rescan_error_fails_closed(self, project, monkeypatch):
+        def fail_scan(self, repo_path):
+            raise RuntimeError("scanner unavailable")
+
+        monkeypatch.setattr(PythonScanner, "scan", fail_scan)
+        result = validate_patch_integrity("myfile.py", str(project))
+
+        assert result["success"] is False
+        assert result["gate"] == "rescan"
+        assert result["gates"] == {
+            "syntax": "passed",
+            "rescan": "failed",
+            "tests": "not_run",
+        }
+        assert "scanner unavailable" in result["feedback"]
+
+    def test_same_basename_finding_is_not_attributed_to_target(self, project, monkeypatch):
+        (project / "myfile.py").write_text("value = 1\n", encoding="utf-8")
+        other_file_finding = Finding(
+            file=f"{project.name}/other/myfile.py",
+            line=1,
+            col=0,
+            severity="CRITICAL",
+            cwe_id="CWE-95",
+            description="Finding belongs to a different file.",
+            fix_hint="",
+        )
+        monkeypatch.setattr(
+            PythonScanner,
+            "scan",
+            lambda self, repo_path: [other_file_finding],
+        )
+        result = validate_patch_integrity("myfile.py", str(project))
+
+        assert result["gate"] == "tests"
+        assert result["gates"]["rescan"] == "passed"
+        assert result["gates"]["tests"] == "not_run"
+
+    def test_preexisting_high_finding_is_not_reported_as_new(self, project, monkeypatch):
+        (project / "myfile.py").write_text("value = 1\n", encoding="utf-8")
+        existing_finding = Finding(
+            file=f"{project.name}/myfile.py",
+            line=1,
+            col=0,
+            severity="HIGH",
+            cwe_id="CWE-78",
+            description="Pre-existing high severity finding.",
+            fix_hint="",
+        )
+        monkeypatch.setattr(
+            PythonScanner,
+            "scan",
+            lambda self, repo_path: [existing_finding],
+        )
+
+        result = validate_patch_integrity(
+            "myfile.py",
+            str(project),
+            original_cwe_id="CWE-95",
+            baseline_findings=[existing_finding],
+        )
+
+        assert result["gate"] == "tests"
+        assert result["gates"]["rescan"] == "passed"
+
+    def test_new_high_finding_fails_against_baseline(self, project, monkeypatch):
+        (project / "myfile.py").write_text("value = 1\n", encoding="utf-8")
+        introduced_finding = Finding(
+            file=f"{project.name}/myfile.py",
+            line=1,
+            col=0,
+            severity="HIGH",
+            cwe_id="CWE-78",
+            description="New high severity finding.",
+            fix_hint="",
+        )
+        monkeypatch.setattr(
+            PythonScanner,
+            "scan",
+            lambda self, repo_path: [introduced_finding],
+        )
+
+        result = validate_patch_integrity(
+            "myfile.py",
+            str(project),
+            baseline_findings=[],
+        )
+
+        assert result["success"] is False
+        assert result["gate"] == "rescan"
+        assert "introduced new high-severity" in result["feedback"]
+
+    def test_baseline_cwe_count_must_decrease(self, project, monkeypatch):
+        (project / "myfile.py").write_text("value = 1\n", encoding="utf-8")
+        baseline = [
+            Finding(
+                file=f"{project.name}/myfile.py",
+                line=line,
+                col=0,
+                severity="CRITICAL",
+                cwe_id="CWE-95",
+                description="Direct eval finding.",
+                fix_hint="",
+            )
+            for line in (1, 2)
+        ]
+        monkeypatch.setattr(
+            PythonScanner,
+            "scan",
+            lambda self, repo_path: baseline[:1],
+        )
+
+        result = validate_patch_integrity(
+            "myfile.py",
+            str(project),
+            original_cwe_id="CWE-95",
+            baseline_findings=baseline,
+        )
+
+        assert result["gate"] == "tests"
+        assert result["gates"]["rescan"] == "passed"
+
+    def test_missing_test_suite_does_not_count_as_verified(self, project, monkeypatch):
+        (project / "myfile.py").write_text("value = 1\n", encoding="utf-8")
+        monkeypatch.setattr(PythonScanner, "scan", lambda self, repo_path: [])
+
+        result = validate_patch_integrity("myfile.py", str(project))
+
+        assert result["success"] is False
+        assert result["gate"] == "tests"
+        assert result["gates"]["tests"] == "not_run"
+        assert "cannot be verified" in result["feedback"]
+
+    def test_test_runner_error_fails_closed(self, project, monkeypatch):
+        (project / "myfile.py").write_text("value = 1\n", encoding="utf-8")
+        (project / "tests").mkdir()
+        monkeypatch.setattr(PythonScanner, "scan", lambda self, repo_path: [])
+
+        def fail_pytest(command, **kwargs):
+            if "py_compile" in command:
+                return subprocess.CompletedProcess(command, 0, "", "")
+            raise OSError("pytest could not start")
+
+        monkeypatch.setattr("agent.tools.subprocess.run", fail_pytest)
+        result = validate_patch_integrity("myfile.py", str(project))
+
+        assert result["success"] is False
+        assert result["gate"] == "tests"
+        assert result["gates"]["tests"] == "failed"
+        assert "pytest could not start" in result["feedback"]
+
+    def test_all_gates_must_pass_for_verified_success(self, project, monkeypatch):
+        (project / "myfile.py").write_text("value = 1\n", encoding="utf-8")
+        tests_dir = project / "tests"
+        tests_dir.mkdir()
+        (tests_dir / "test_ok.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+        monkeypatch.setattr(PythonScanner, "scan", lambda self, repo_path: [])
+
+        result = validate_patch_integrity("myfile.py", str(project))
+
+        assert result["success"] is True
+        assert result["gate"] == "all"
+        assert result["gates"] == {
+            "syntax": "passed",
+            "rescan": "passed",
+            "tests": "passed",
+        }

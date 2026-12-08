@@ -21,32 +21,49 @@ import os
 import sys
 from pathlib import Path
 
-import click
 from rich.console import Console
 from rich.prompt import Confirm
 
-from config.loader import load_settings
-from scanner import PythonScanner
-from rag.store import VectorStoreManager
-from rag.retriever import KnowledgeRetriever
 from agent.orchestrator import CodeRepairOrchestrator
 from cli.display import (
     print_banner,
-    print_findings_table,
-    print_finding_detail,
-    print_healing_summary,
     print_error,
-    print_warning,
+    print_findings_table,
+    print_healing_summary,
     print_success,
+    print_warning,
 )
+from config.loader import load_settings
+from rag.retriever import KnowledgeRetriever
+from rag.store import VectorStoreManager
+from scanner import PythonScanner
+from scanner.base import Finding
 
 console = Console()
+
+
+def _enforce_ci_threshold(findings: list[Finding], fail_on: str | None) -> None:
+    severity_order = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+    threshold = severity_order.get((fail_on or "low").lower(), 0)
+    failures = [
+        finding
+        for finding in findings
+        if severity_order.get(finding.severity.lower(), 0) >= threshold
+    ]
+    if failures:
+        print_error(
+            f"CI threshold '{(fail_on or 'low').lower()}' not met: "
+            f"{len(failures)} unresolved finding(s)."
+        )
+        sys.exit(1)
 
 
 def execute_audit_pipeline(
     target_path: str,
     dry_run: bool = False,
     interactive: bool = False,
+    ci: bool = False,
+    fail_on: str | None = None,
 ) -> None:
     """
     Main audit pipeline.  Called by the `auditor scan` CLI command.
@@ -55,8 +72,12 @@ def execute_audit_pipeline(
         target_path:  Absolute or relative path to the directory to scan.
         dry_run:      If True, show findings but do not apply any patches.
         interactive:  If True, prompt the user to approve each diff before applying.
+        ci:           If True, return a non-zero exit status for unresolved findings.
+        fail_on:      Minimum unresolved severity that fails CI; defaults to low.
     """
     print_banner()
+    if ci:
+        interactive = False
 
     path_obj = Path(target_path).resolve()
     if not path_obj.exists():
@@ -115,6 +136,8 @@ def execute_audit_pipeline(
 
     if dry_run:
         print_warning("--dry-run active: no patches will be applied.")
+        if ci:
+            _enforce_ci_threshold(findings, fail_on)
         return
 
     # ── 5. API key check before entering the agent loop ───────────────────────
@@ -154,3 +177,10 @@ def execute_audit_pipeline(
 
     # ── 8. Final summary ──────────────────────────────────────────────────────
     print_healing_summary(results)
+    if ci:
+        unresolved = [
+            result.finding
+            for result in results
+            if result.status != "fixed"
+        ]
+        _enforce_ci_threshold(unresolved, fail_on)

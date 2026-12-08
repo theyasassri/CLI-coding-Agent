@@ -15,10 +15,10 @@ from __future__ import annotations
 
 from typing import List, Sequence
 
+from rich import box
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
-from rich import box
 
 from scanner.base import Finding
 
@@ -124,7 +124,7 @@ def print_healing_summary(results: Sequence) -> None:
         show_lines=False,
     )
     table.add_column("Finding",   style="cyan",  no_wrap=True)
-    table.add_column("Status",    justify="center", no_wrap=True, width=14)
+    table.add_column("Status",    justify="center", no_wrap=True, width=18)
     table.add_column("Gate",      justify="center", width=10)
     table.add_column("Message",   ratio=2)
 
@@ -132,6 +132,7 @@ def print_healing_summary(results: Sequence) -> None:
         "fixed":        "bold green",
         "needs_review": "bold yellow",
         "skipped":      "dim",
+        "rollback_failed": "bold red",
     }
 
     for r in results:
@@ -151,11 +152,13 @@ def print_healing_summary(results: Sequence) -> None:
     fixed  = sum(1 for r in results if r.status == "fixed")
     review = sum(1 for r in results if r.status == "needs_review")
     skip   = sum(1 for r in results if r.status == "skipped")
+    rollback_failed = sum(1 for r in results if r.status == "rollback_failed")
 
     console.print(
         f"\n[bold green]{fixed} fixed[/bold green]  "
         f"[bold yellow]{review} need review[/bold yellow]  "
-        f"[dim]{skip} skipped[/dim]\n"
+        f"[dim]{skip} skipped[/dim]  "
+        f"[bold red]{rollback_failed} rollback failed[/bold red]\n"
     )
 
 

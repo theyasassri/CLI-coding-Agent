@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 import click
@@ -23,8 +22,8 @@ from rich.console import Console
 
 from cli.commands.audit import execute_audit_pipeline
 from config.loader import load_settings
-from rag.store import VectorStoreManager
 from rag.indexer import KnowledgeIndexer
+from rag.store import VectorStoreManager
 
 console = Console()
 
@@ -191,6 +190,8 @@ def scan(
         target_path=target_path,
         dry_run=dry_run,
         interactive=interactive,
+        ci=ci,
+        fail_on=fail_on,
     )
 
 
